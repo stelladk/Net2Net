@@ -83,88 +83,198 @@ class _MNIST:
         self.train = _Dataset(x_train, y_train)
         self.test  = _Dataset(x_test,  y_test)
 
-MAX_ITER = 1000
-TEST_ITER = 500
-mnist = input_data.read_data_sets('MNIST_data', one_hot=True)
 
-def train_a_student_network_deeper():
-    new_w1, new_b1 = tf_net2deeper(MODEL, WEIGHT, 'conv1')
-    with tf.Graph().as_default():
-        with tf.Session(config=tf.ConfigProto(allow_soft_placement=True)) as sess:
-            x = tf.placeholder(tf.float32, shape=[None, 784])
-            y_ = tf.placeholder(tf.float32, shape=[None, 10])
-            x_image = tf.reshape(x, [-1,28,28,1])
-            net = ops.conv2d(x_image, 32, [5, 5], scope='conv1')
-            net = ops.conv2d(net, 32, [5, 5], scope='conv1_new', initializer='constant', weights=new_w1, bias=new_b1, restore=False)
-            net = ops.max_pool(net, [2, 2], scope='pool1')
-            net = ops.conv2d(net, 64, [5, 5], scope='conv2')
-            net = ops.max_pool(net, [2, 2], scope='pool2')
-            net = ops.flatten(net, scope='pool2_flat')
-            net = ops.fc(net, 1024, scope='fc1')
-            net = ops.fc(net, 10, activation=None, scope='fc2')
-            y_conv = tf.nn.softmax(net)
-            cross_entropy = tf.reduce_mean(-tf.reduce_sum(y_ * tf.log(y_conv), axis=[1]))
-            model = tf.train.AdamOptimizer(1e-4).minimize(cross_entropy)
-            correct_prediction = tf.equal(tf.argmax(y_conv,1), tf.argmax(y_,1))
-            accuracy = tf.reduce_mean(tf.cast(correct_prediction, tf.float32))
-            tf.summary.scalar('loss', cross_entropy)
-            tf.summary.scalar('acc', accuracy)
-            merged = tf.summary.merge_all()
-            saver = tf.train.Saver()
-            writer = tf.summary.FileWriter('./logs-deeper', sess.graph)
-            sess.run(tf.global_variables_initializer())
-            variables_to_restore = tf.get_collection(variables.VARIABLES_TO_RESTORE)
-            saver = tf.train.Saver(variables_to_restore)
-            saver.restore(sess, WEIGHT)
-            print('Net2Deeper...')
-            for i in range(MAX_ITER):
-                batch = mnist.train.next_batch(BATCH_SIZE)
-                sess.run(model, feed_dict={x: batch[0], y_: batch[1]})
-                if i % 100 == 0:
-                    summary_str, acc = sess.run([merged, accuracy], feed_dict={x: mnist.test.images, y_: mnist.test.labels})
-                    writer.add_summary(summary_str, i)
-                    print('[Iter: {}] Validation Accuracy : {:.4f}'.format(i,acc))
+class _NpyDataset:
+    """Loads a custom dataset from .npy files.
 
-def train_a_student_network_deeper_rand_init():
-    with tf.Graph().as_default():
-        with tf.Session(config=tf.ConfigProto(allow_soft_placement=True)) as sess:
-            x = tf.placeholder(tf.float32, shape=[None, 784])
-            y_ = tf.placeholder(tf.float32, shape=[None, 10])
-            x_image = tf.reshape(x, [-1,28,28,1])
-            net = ops.conv2d(x_image, 32, [5, 5], scope='conv1', stddev=0.1, bias=0.1)
-            net = ops.conv2d(net, 32, [5, 5], scope='conv1_new', stddev=0.1, bias=0.1, restore=False)
-            net = ops.max_pool(net, [2, 2], scope='pool1')
-            net = ops.conv2d(net, 64, [5, 5], scope='conv2', stddev=0.1, bias=0.1)
-            net = ops.max_pool(net, [2, 2], scope='pool2')
-            net = ops.flatten(net, scope='pool2_flat')
-            net = ops.fc(net, 1024, scope='fc1', stddev=0.1, bias=0.1)
-            net = ops.fc(net, 10, activation=None, scope='fc2', stddev=0.1, bias=0.1)
-            y_conv = tf.nn.softmax(net)
-            cross_entropy = tf.reduce_mean(-tf.reduce_sum(y_ * tf.log(y_conv), axis=[1]))
-            model = tf.train.AdamOptimizer(1e-4).minimize(cross_entropy)
-            correct_prediction = tf.equal(tf.argmax(y_conv,1), tf.argmax(y_,1))
-            accuracy = tf.reduce_mean(tf.cast(correct_prediction, tf.float32))
-            tf.summary.scalar('loss', cross_entropy)
-            tf.summary.scalar('acc', accuracy)
-            merged = tf.summary.merge_all()
-            saver = tf.train.Saver()
-            writer = tf.summary.FileWriter('./logs-deeper-rand', sess.graph)
-            sess.run(tf.global_variables_initializer())
-            variables_to_restore = tf.get_collection(variables.VARIABLES_TO_RESTORE)
-            saver = tf.train.Saver(variables_to_restore)
-            saver.restore(sess, WEIGHT)
-            print('Net2Deeper Baseline (Rand init)...')
-            for i in range(MAX_ITER):
-                batch = mnist.train.next_batch(BATCH_SIZE)
-                sess.run(model, feed_dict={x: batch[0], y_: batch[1]})
-                if i % 100 == 0:
-                    summary_str, acc = sess.run([merged, accuracy], feed_dict={x: mnist.test.images, y_: mnist.test.labels})
-                    writer.add_summary(summary_str, i)
-                    print('[Iter: {}] Validation Accuracy : {:.4f}'.format(i,acc))
-# Use MNIST by default. To switch to any web dataset, replace with e.g.:
-#   mnist = AddNIST()
-# Note: the network architecture below is sized for MNIST (28x28, 10 classes).
-# If you switch datasets update the model builders (input size, num_classes) accordingly.
+    Expected file shapes:
+      train_images / test_images : (N, H, W) grayscale or (N, H, W, C) color
+      train_labels / test_labels : (N,) integer class indices
+
+    Args:
+        train_images_path: path to .npy file with training images
+        train_labels_path: path to .npy file with training labels (integer indices)
+        test_images_path:  path to .npy file with test images
+        test_labels_path:  path to .npy file with test labels (integer indices)
+        num_classes:       number of output classes (used for one-hot encoding)
+        img_h, img_w:      spatial dimensions of each image
+        in_channels:       number of channels (1 for grayscale, 3 for RGB)
+    """
+    def __init__(self, train_images_path, train_labels_path,
+                 test_images_path, test_labels_path,
+                 num_classes=10, img_h=28, img_w=28, in_channels=1):
+        self.num_classes = num_classes
+        self.img_h       = img_h
+        self.img_w       = img_w
+        self.in_channels = in_channels
+        input_size = img_h * img_w * in_channels
+        x_train = np.load(train_images_path).reshape(-1, input_size).astype(np.float32) / 255.0
+        x_test  = np.load(test_images_path).reshape(-1, input_size).astype(np.float32) / 255.0
+        y_train = np.eye(num_classes)[np.load(train_labels_path)].astype(np.float32)
+        y_test  = np.eye(num_classes)[np.load(test_labels_path)].astype(np.float32)
+        self.train = _Dataset(x_train, y_train)
+        self.test  = _Dataset(x_test,  y_test)
+
+
+class _NpyWebDataset:
+    """Downloads a ZIP of .npy files from a URL and exposes the same .train/.test interface.
+
+    Mirrors the NpyWebDataset logic from experimental_grow/tools/datasets.py but uses only
+    numpy + requests (no extra dependencies), so it is framework-agnostic.
+
+    The ZIP is expected to contain .npy files whose names encode their role:
+      - files containing '_x' are data arrays
+      - files containing '_y' are label arrays
+      - files containing 'train' or 'valid' belong to the training split
+      - files containing 'test' belong to the test split
+
+    Data arrays may be stored as:
+      (N, C, H, W) -> transposed to (N, H, W, C)
+      (N, H, W)    -> expanded to   (N, H, W, 1)
+
+    Labels are integer class indices and are converted to one-hot vectors.
+    If the data max > 1.0 it is assumed to be uint8 [0-255] and normalized to [0,1].
+
+    Subclasses must set NUM_CLASSES and call super().__init__(url, name).
+    """
+
+    NUM_CLASSES = 10  # override in subclasses
+    DATA_KEY    = '_x'
+    LABEL_KEY   = '_y'
+
+    def __init__(self, url, name='', root='../data'):
+        self.url  = url
+        self.name = name if name else hashlib.sha256(url.encode()).hexdigest()
+        self.root = Path(os.path.expanduser(root))
+
+        extract_dir = self._download_and_extract()
+
+        x_train, y_train = self._load_split(extract_dir, train=True)
+        x_test,  y_test  = self._load_split(extract_dir, train=False)
+
+        # x_train is (N, H, W, C) after _load_split normalises the layout.
+        # Store spatial metadata so model builders can read them from the dataset.
+        self.img_h       = x_train.shape[1]
+        self.img_w       = x_train.shape[2]
+        self.in_channels = x_train.shape[3]
+        self.num_classes = self.NUM_CLASSES
+
+        # Flatten spatial dims and normalize to [0,1].
+        input_size = int(np.prod(x_train.shape[1:]))
+        x_train = x_train.reshape(-1, input_size).astype(np.float32)
+        x_test  = x_test.reshape(-1, input_size).astype(np.float32)
+        if x_train.max() > 1.0:
+            x_train /= 255.0
+            x_test  /= 255.0
+
+        # Convert integer labels (N,) -> one-hot (N, NUM_CLASSES).
+        y_train = np.eye(self.NUM_CLASSES)[y_train.astype(int)].astype(np.float32)
+        y_test  = np.eye(self.NUM_CLASSES)[y_test.astype(int)].astype(np.float32)
+
+        self.train = _Dataset(x_train, y_train)
+        self.test  = _Dataset(x_test,  y_test)
+
+    def _download_and_extract(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        zip_path    = self.root / f'{self.name}.zip'
+        extract_dir = self.root / f'{self.name}_extracted'
+
+        if not zip_path.exists():
+            print(f'Downloading {self.name}...')
+            r = requests.get(self.url, stream=True)
+            r.raise_for_status()
+            with open(zip_path, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    f.write(chunk)
+
+        if not extract_dir.exists():
+            print(f'Extracting {self.name}...')
+            with zipfile.ZipFile(zip_path, 'r') as zf:
+                zf.extractall(extract_dir)
+
+        return extract_dir
+
+    def _load_split(self, extract_dir, train=True):
+        files    = list(extract_dir.rglob('*.npy'))
+        prefixes = ['train', 'valid'] if train else ['test']
+
+        data_files  = sorted([f for f in files if self.DATA_KEY  in f.name and any(p in f.name for p in prefixes)])
+        label_files = sorted([f for f in files if self.LABEL_KEY in f.name and any(p in f.name for p in prefixes)])
+
+        split_name = 'train' if train else 'test'
+        assert len(data_files) == len(label_files) > 0, \
+            f'No matching .npy files found for {split_name} split in {extract_dir}'
+
+        data   = np.concatenate([np.load(f) for f in data_files],  axis=0)
+        labels = np.concatenate([np.load(f) for f in label_files], axis=0)
+
+        # Normalise layout to (N, H, W, C).
+        if data.ndim == 4:    # (N, C, H, W) -> (N, H, W, C)
+            data = np.transpose(data, (0, 2, 3, 1))
+        elif data.ndim == 3:  # (N, H, W) grayscale -> (N, H, W, 1)
+            data = data[..., np.newaxis]
+
+        return data, labels
+
+
+class AddNIST(_NpyWebDataset):
+    """Addition of two MNIST digits — 20 classes (sums 0..18, capped at 19)."""
+    NUM_CLASSES = 20
+    def __init__(self):
+        super().__init__(url='https://data.ncl.ac.uk/ndownloader/articles/24574354/versions/1', name='AddNIST')
+
+
+class MultNIST(_NpyWebDataset):
+    """Multiplication of two MNIST digits — 10 classes."""
+    NUM_CLASSES = 10
+    def __init__(self):
+        super().__init__(url='https://data.ncl.ac.uk/ndownloader/articles/24574678/versions/1', name='MultNIST')
+
+
+class CIFARTile(_NpyWebDataset):
+    """2x2 tiled CIFAR images — 4 classes."""
+    NUM_CLASSES = 4
+    def __init__(self):
+        super().__init__(url='https://data.ncl.ac.uk/ndownloader/articles/24551539/versions/1', name='CIFARTile')
+
+
+class LanguageASPELL(_NpyWebDataset):
+    """Spell-checking language dataset — 10 classes."""
+    NUM_CLASSES = 10
+    def __init__(self):
+        super().__init__(url='https://data.ncl.ac.uk/ndownloader/articles/24574729/versions/1', name='LanguageASPELL')
+
+
+class Gutenberg(_NpyWebDataset):
+    """Gutenberg text dataset — 6 classes."""
+    NUM_CLASSES = 6
+    def __init__(self):
+        super().__init__(url='https://data.ncl.ac.uk/ndownloader/articles/24574753/versions/1', name='Gutenberg')
+
+class GeoClassing(_NpyWebDataset):
+    """Geographical image classification — 10 classes."""
+    NUM_CLASSES = 10
+    def __init__(self):
+        super().__init__(url='https://data.ncl.ac.uk/ndownloader/articles/24050256/versions/3', name='GeoClassing')
+
+
+class Chesseract(_NpyWebDataset):
+    """Chess board state recognition — 3 classes."""
+    NUM_CLASSES = 3
+    def __init__(self):
+        super().__init__(url='https://data.ncl.ac.uk/ndownloader/articles/24118743/versions/2', name='Chesseract')
+
+
+class GameOfLife(_NpyWebDataset):
+    """Conway's Game of Life next-state prediction — 25 classes."""
+    NUM_CLASSES = 25
+    def __init__(self):
+        super().__init__(url='https://data.ncl.ac.uk/ndownloader/articles/30000835/versions/1', name='GameOfLife')
+
+
+# Active dataset — swap this line to run on any other dataset.
+# All models read in_channels, img_h, img_w, num_classes from this object,
+# so no other changes are needed when switching datasets.
 mnist = MultNIST()
 
 
