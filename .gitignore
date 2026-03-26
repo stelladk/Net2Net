@@ -4,3 +4,6 @@
 checkpoint
 MNIST_data/
 logs*
+
+.vscode
+*.pt

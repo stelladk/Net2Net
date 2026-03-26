@@ -25,6 +25,7 @@ import requests
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
 from net2net import Net2Net
 
 try:
@@ -34,8 +35,8 @@ except ImportError:
     _TENSORBOARD = False
 
 WEIGHT     = './teacher_weights.pt'
-BATCH_SIZE = 50
-MAX_ITER   = 1000
+BATCH_SIZE = 256
+NUM_EPOCHS = 100
 DEVICE     = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 
@@ -43,24 +44,18 @@ DEVICE     = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 # Dataset classes
 # ---------------------------------------------------------------------------
 
-class _Dataset:
-    """Minimal dataset wrapper exposing next_batch()."""
+class _Dataset(Dataset):
+    """Minimal dataset wrapper compatible with torch.utils.data.DataLoader."""
     def __init__(self, images, labels):
-        self.images = images
-        self.labels = labels
-        self._index = 0
+        # Store as float32 tensors so DataLoader collation requires no dtype conversion.
+        self.images = torch.from_numpy(images)
+        self.labels = torch.from_numpy(labels)
 
-    def next_batch(self, batch_size):
-        start = self._index
-        self._index += batch_size
-        if self._index > len(self.images):
-            # Reshuffle and wrap around when the epoch ends.
-            perm = np.random.permutation(len(self.images))
-            self.images = self.images[perm]
-            self.labels = self.labels[perm]
-            self._index = batch_size
-            start = 0
-        return self.images[start:self._index], self.labels[start:self._index]
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, idx):
+        return self.images[idx], self.labels[idx]
 
 
 class _MNIST:
@@ -275,7 +270,7 @@ class GameOfLife(_NpyWebDataset):
 # Active dataset — swap this line to run on any other dataset.
 # All models read in_channels, img_h, img_w, num_classes from this object,
 # so no other changes are needed when switching datasets.
-mnist = MultNIST()
+dataset = MultNIST()
 
 
 # ---------------------------------------------------------------------------
@@ -423,41 +418,50 @@ def _train(model, label, log_dir):
     PyTorch GradientTape equivalent: zero_grad -> forward -> loss -> backward -> step.
     """
     model = model.to(DEVICE)
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
     # CrossEntropyLoss = log_softmax + NLLLoss. Replaces the original:
     #   y_conv = tf.nn.softmax(net)
     #   cross_entropy = -sum(y_ * log(y_conv))
     # It expects integer class indices as targets, not one-hot vectors.
-    loss_fn = nn.CrossEntropyLoss()
-    writer  = SummaryWriter(log_dir) if _TENSORBOARD else None
+    loss_fn    = nn.CrossEntropyLoss()
+    writer     = SummaryWriter(log_dir) if _TENSORBOARD else None
+    # shuffle=True re-randomises order each epoch; drop_last avoids a tiny final batch.
+    train_loader = DataLoader(dataset.train, batch_size=BATCH_SIZE, shuffle=True,  drop_last=True)
+    test_loader  = DataLoader(dataset.test,  batch_size=BATCH_SIZE, shuffle=False)
 
     print(f'{label}...')
-    for i in range(MAX_ITER):
-        x_np, y_np = mnist.train.next_batch(BATCH_SIZE)
-        x = torch.from_numpy(x_np).to(DEVICE)
-        # Dataset stores one-hot labels; convert to class indices for CrossEntropyLoss.
-        y = torch.from_numpy(y_np).argmax(dim=1).to(DEVICE)
+    for epoch in range(NUM_EPOCHS):
+        # Inner loop: one gradient step per batch, covering all training samples once.
+        model.train()
+        for x, y_onehot in train_loader:
+            x = x.to(DEVICE)
+            # Labels are stored as one-hot; CrossEntropyLoss needs integer class indices.
+            y = y_onehot.argmax(dim=1).to(DEVICE)
+            optimizer.zero_grad()
+            loss = loss_fn(model(x), y)
+            loss.backward()
+            optimizer.step()
 
-        optimizer.zero_grad()
-        loss = loss_fn(model(x), y)
-        loss.backward()
-        optimizer.step()
-
-        if i % 100 == 0 or i == MAX_ITER-1:
-            # model.eval() disables dropout / batchnorm running-stats updates during eval.
-            # model.train() re-enables them afterwards.
-            model.eval()
-            with torch.no_grad():  # disable gradient tracking for inference
-                x_test = torch.from_numpy(mnist.test.images).to(DEVICE)
-                y_test = torch.from_numpy(mnist.test.labels).argmax(dim=1).to(DEVICE)
+        # Evaluate once per epoch on the full test set.
+        # model.eval() disables dropout / batchnorm running-stats updates during eval.
+        # model.train() is called at the top of the next epoch.
+        model.eval()
+        total, correct, total_loss = 0, 0, 0.0
+        with torch.no_grad():  # disable gradient tracking for inference
+            for x_test, y_test_onehot in test_loader:
+                x_test = x_test.to(DEVICE)
+                y_test = y_test_onehot.argmax(dim=1).to(DEVICE)
                 logits = model(x_test)
-                acc      = (logits.argmax(dim=1) == y_test).float().mean().item()
-                loss_val = loss_fn(logits, y_test).item()
-            model.train()
-            if writer:
-                writer.add_scalar('loss', loss_val, i)
-                writer.add_scalar('acc',  acc,      i)
-            print(f'[Iter: {i}] Validation Accuracy : {acc:.4f}')
+                total_loss += loss_fn(logits, y_test).item() * len(x_test)
+                correct    += (logits.argmax(dim=1) == y_test).sum().item()
+                total      += len(x_test)
+        acc      = correct / total
+        loss_val = total_loss / total
+        if writer:
+            writer.add_scalar('loss', loss_val, epoch)
+            writer.add_scalar('acc',  acc,      epoch)
+        if epoch % 10 == 0 or epoch == NUM_EPOCHS-1:
+            print(f'[Epoch: {epoch}/{NUM_EPOCHS}] Validation Accuracy : {acc:.4f}')
 
     if writer:
         writer.close()
@@ -470,10 +474,10 @@ def _train(model, label, log_dir):
 def _ds_kwargs():
     """Return the dataset shape/class kwargs shared by all model constructors."""
     return dict(
-        in_channels=mnist.in_channels,
-        img_h=mnist.img_h,
-        img_w=mnist.img_w,
-        num_classes=mnist.num_classes,
+        in_channels=dataset.in_channels,
+        img_h=dataset.img_h,
+        img_w=dataset.img_w,
+        num_classes=dataset.num_classes,
     )
 
 
