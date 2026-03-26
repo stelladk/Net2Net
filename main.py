@@ -467,8 +467,18 @@ def _train(model, label, log_dir):
 # Experiments
 # ---------------------------------------------------------------------------
 
+def _ds_kwargs():
+    """Return the dataset shape/class kwargs shared by all model constructors."""
+    return dict(
+        in_channels=mnist.in_channels,
+        img_h=mnist.img_h,
+        img_w=mnist.img_w,
+        num_classes=mnist.num_classes,
+    )
+
+
 def train_a_teacher_network():
-    model = _TeacherNet()
+    model = _TeacherNet(**_ds_kwargs())
     _train(model, 'Teacher Network', './logs')
     # state_dict() is a plain dict of {layer_name: tensor}. Replaces tf.train.Saver
     # which saved a TF1 checkpoint (.meta + .index + .data files).
@@ -479,14 +489,14 @@ def train_a_student_network_wider():
     new_width = 128
 
     # Load teacher and extract conv1/conv2 weights for the Net2Wider transformation.
-    teacher = _TeacherNet().to('cpu')
+    teacher = _TeacherNet(**_ds_kwargs()).to('cpu')
     teacher.load_state_dict(torch.load(WEIGHT, map_location='cpu'))
     n2n = Net2Net()
-    w1, b1 = _get_conv_weights(teacher.conv1)  # (5,5,1,32)
-    w2, b2 = _get_conv_weights(teacher.conv2)  # (5,5,32,64)
+    w1, b1 = _get_conv_weights(teacher.conv1)
+    w2, b2 = _get_conv_weights(teacher.conv2)
     nw1, nb1, nw2 = n2n.wider(w1, b1, w2, new_width, True)
 
-    student = _WiderNet(new_width)
+    student = _WiderNet(new_width, **_ds_kwargs())
     # Restore fc1/fc2 from teacher (same shapes); conv1/conv2 are set manually below.
     _load_teacher_weights(student)
     _set_conv_weights(student.conv1, nw1, nb1)
@@ -497,14 +507,14 @@ def train_a_student_network_wider():
 def train_a_student_network_wider_rand_pad():
     new_width = 128
 
-    teacher = _TeacherNet().to('cpu')
+    teacher = _TeacherNet(**_ds_kwargs()).to('cpu')
     teacher.load_state_dict(torch.load(WEIGHT, map_location='cpu'))
     n2n = Net2Net()
     w1, b1 = _get_conv_weights(teacher.conv1)
     w2, b2 = _get_conv_weights(teacher.conv2)
     nw1, nb1, nw2 = n2n.wider_rand(w1, b1, w2, new_width)
 
-    student = _WiderNet(new_width)
+    student = _WiderNet(new_width, **_ds_kwargs())
     _load_teacher_weights(student)
     _set_conv_weights(student.conv1, nw1, nb1)
     _set_conv_weights(student.conv2, nw2, b2)
@@ -513,16 +523,16 @@ def train_a_student_network_wider_rand_pad():
 
 def train_a_student_network_deeper():
     # Step 1: compute identity weights for the new layer from teacher's conv1 kernel.
-    teacher = _TeacherNet().to('cpu')
+    teacher = _TeacherNet(**_ds_kwargs()).to('cpu')
     teacher.load_state_dict(torch.load(WEIGHT, map_location='cpu'))
     n2n = Net2Net()
-    w1, _ = _get_conv_weights(teacher.conv1)  # (5,5,1,32)
-    new_w, new_b = n2n.deeper(w1, True)       # identity: (5,5,32,32)
+    w1, _ = _get_conv_weights(teacher.conv1)
+    new_w, new_b = n2n.deeper(w1, True)  # identity kernel: (5,5,conv1_out,conv1_out)
 
     # Step 2: build deeper student. _load_teacher_weights restores conv1, conv2,
     # fc1, fc2 (all match). conv1_new is absent from the checkpoint so it keeps
     # its default random init until we overwrite it below.
-    student = _DeeperNet()
+    student = _DeeperNet(**_ds_kwargs())
     _load_teacher_weights(student)
 
     # Step 3: seed conv1_new with the identity kernel so the student starts
@@ -533,9 +543,9 @@ def train_a_student_network_deeper():
 
 def train_a_student_network_deeper_rand_init():
     # Baseline: same deeper architecture but conv1_new keeps random init.
-    teacher = _TeacherNet().to('cpu')
+    teacher = _TeacherNet(**_ds_kwargs()).to('cpu')
     teacher.load_state_dict(torch.load(WEIGHT, map_location='cpu'))
-    student = _DeeperNet()
+    student = _DeeperNet(**_ds_kwargs())
     _load_teacher_weights(student)
     # conv1_new intentionally left with random weights — no identity seeding.
     _train(student, 'Net2Deeper Baseline (Rand init)', './logs-deeper-rand')
