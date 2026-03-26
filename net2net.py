@@ -25,7 +25,13 @@ class Net2Net(object):
             weight: weight matrix where the layer to be deepened
 
         Returns:
-            Identity matrix & bias fitted to input weight
+            Identity matrix & bias fitted to input weight.
+
+        CONSTRAINT (paper §3.2): Function preservation only holds if the activation
+        function φ is idempotent: φ(φ(x)) = φ(x).
+          - ReLU: relu(relu(x)) = relu(x) ✓ safe
+          - Sigmoid: σ(σ(x)) ≠ σ(x) ✗ Net2Deeper is INVALID with sigmoid
+        The caller must ensure the activation satisfies this property.
         """
         assert weight.ndim == 4 or weight.ndim == 2, 'Check weight.ndim'
         if weight.ndim == 2:
@@ -143,9 +149,22 @@ class Net2Net(object):
             student_w1 = np.concatenate((student_w1, new_weight), axis=3)
             student_b1 = np.append(student_b1, teacher_b1[teacher_index])
         # next layer update (i+1)
+        # BUG (paper §3.1): The paper requires adding small random noise to the outgoing
+        # weights of each replicated neuron AFTER scaling, to break gradient symmetry.
+        # Without noise, all copies of a neuron receive identical gradients during
+        # backprop (same incoming weights → same pre-activation → same loss gradient),
+        # so they can never diverge. The student's added width is wasted capacity.
+        # Fix: multiply new_weight_re by (1 + epsilon) where epsilon ~ N(0, small_std)
+        # before appending, and update student_w2[teacher_index] to 1/factor of original
+        # (not the noisy copy) so function preservation still holds at init.
         for i in range(len(rand)):
             teacher_index = rand[i]
+            # replication_factor[teacher_index] = number of extra copies drawn from rand.
+            # +1 accounts for the original neuron, giving the total number of copies.
             factor = replication_factor[teacher_index] + 1
+            # NOTE: this assert is a tautology — teacher_index is always an element of
+            # rand, so replication_factor[teacher_index] >= 1, meaning factor >= 2 > 1
+            # always. It can never catch a real error.
             assert factor > 1, 'Error in Net2Wider'
             new_weight = teacher_w2[:, :, teacher_index, :]*(1./factor)
             new_weight_re = new_weight[:, :, np.newaxis, :]
@@ -193,6 +212,9 @@ class Net2Net(object):
             new_weight = np.random.normal(0, 0.1, size=shape)
             new_weight = new_weight[:, :, :, np.newaxis]
             student_w1 = np.concatenate((student_w1, new_weight), axis=3)
+            # BUG: bias for new neurons is hardcoded to 0.1 regardless of the existing
+            # neurons' bias values. Should be 0.0 (or sampled consistently) to avoid
+            # artificially shifting activations for the randomly added neurons.
             student_b1 = np.append(student_b1, 0.1)
         # next layer update (i+1)
         for i in range(size):
@@ -216,15 +238,22 @@ class Net2Net(object):
             student_w1 = np.concatenate((student_w1, new_weight), axis=1)
             student_b1 = np.append(student_b1, teacher_b1[teacher_index])
         # next layer update (i+1)
+        # Same symmetry-breaking noise issue as in _wider_conv above.
         for i in range(len(rand)):
             teacher_index = rand[i]
             factor = replication_factor[teacher_index] + 1
+            # Same tautological assert as in _wider_conv — always true by construction.
             assert factor > 1, 'Error in Net2Wider'
             new_weight = teacher_w2[teacher_index,:]*(1./factor)
             new_weight = new_weight[np.newaxis, :]
             student_w2 = np.concatenate((student_w2, new_weight), axis=0)
             student_w2[teacher_index,:] = new_weight
         if verification:
+            # NOTE: verification tests the LINEAR (pre-activation) case only — no ReLU
+            # is applied between layers. For Net2Wider this is sufficient because
+            # pre-activation equivalence + shared activation function implies
+            # post-activation equivalence. But the idempotency property required by
+            # Net2Deeper (relu(relu(x)) = relu(x)) is never tested anywhere.
             inputs = np.random.rand(1, teacher_w1.shape[0])
             ori1 = np.dot(inputs, teacher_w1) + teacher_b1
             ori2 = np.dot(ori1, teacher_w2)
@@ -245,6 +274,7 @@ class Net2Net(object):
             new_weight = np.random.normal(0, 0.1, size=shape)
             new_weight = new_weight[:, np.newaxis]
             student_w1 = np.concatenate((student_w1, new_weight), axis=1)
+            # BUG: same hardcoded bias=0.1 issue as in _wider_conv_rand.
             student_b1 = np.append(student_b1, 0.1)
         # next layer update (i+1)
         for i in range(size):
